@@ -1,93 +1,95 @@
 # agy-guard
 
-<img src="docs/hero.png" alt="agy 说 SUCCESS 但什么都没产出，agy-guard 抓出挂起" width="100%">
+<img src="docs/hero.png" alt="agy says SUCCESS but produced nothing; agy-guard catches the stall" width="100%">
 
-**Antigravity CLI 说它成功了，其实什么都没干。**
+**Antigravity CLI says it succeeded. It produced nothing.**
 
 ```
-$ agy -p "重构这个模块并跑测试" --json-schema schema.json
+$ agy -p "refactor this module and run tests" --json-schema schema.json
 {"status": "SUCCESS"}          ← exit 0
 $ cat output.json
-                               ← 空的
+                               ← empty
 ```
 
-这是官方 issue [#794](https://github.com/google-antigravity/antigravity-cli/issues/794)：headless 模式下工具调用被沙箱自动拒绝，`agy` 照样返回 **exit 0 + status=SUCCESS + 无输出**。2026 年 8 月开的，官方说「修了」，用户在 1.1.20 / 1.2.7 / 1.2.17 / 1.4.10 / 1.5.3 连续复现 3 个月，跨 macOS / Windows，官方再没回。
+This is upstream issue [#794](https://github.com/google-antigravity/antigravity-cli/issues/794): in headless mode, when a tool call is auto-denied by the sandbox, `agy` still returns **exit 0 + status=SUCCESS + no output**. Opened August 2026. Maintainers said "fixed in 1.1.16". Users reproduced it on 1.1.20, 1.2.7, 1.2.17, 1.4.10, 1.5.3 — three months, five versions, macOS and Windows. No reply since.
 
-另一个坑：后台派活时命令卡在沙箱审批，会话**静默挂起**——transcript 停止写入，没有任何告警，派活方等半天拿到一个空输出。
+The other trap: when a background run hits a command that needs sandbox approval, it **hangs silently**. The transcript stops updating. No error, no notification. You wait 25 minutes and get an empty file.
 
-`agy-guard` 读 Antigravity 的 transcript 做法医，告诉你真相：
+`agy-guard` reads Antigravity's transcript and tells you the truth:
 
 ```
 $ agy-guard run task.md --out result.md
 [agy-guard] cid=8b496ee9 model=gemini-4-neon-xhigh
-[agy-guard] ❌ 最后一步发了 7 个工具调用，只回填 0 个，悬空：read_file, read_file, read_file, read_file, read_file, run_command, run_command。
-  典型原因：命令被沙箱拦截等人批准（#794）、或外网请求挂死（127s）
-[agy-guard] 救活：agy-guard awake 8b496ee9-...
+[agy-guard] ❌ Stalled: no transcript writes for 127s. Last step issued 7 tool call(s), only 0 came back.
+  Dangling: read_file, read_file, read_file, read_file, read_file, run_command, run_command.
+  Typical cause: command blocked by sandbox awaiting approval (#794), or a network call hung.
+[agy-guard] nudge: agy-guard awake 8b496ee9-...
 ```
 
-**exit 1，不再是假成功。** 哪一步、哪个工具、卡了多久，全说清。
+**Exit 1, not a false success.** Which step, which tool, how long it's been stuck — all spelled out.
 
-## 怎么判定（不是猜的）
+## How it decides (not guessed)
 
-从真实挂起会话逆向出来的规则，在 15 个真实会话上零误报：
+The rules were reverse-engineered from real stalled sessions. Zero false positives across 15 real conversations:
 
-| 形态 | 最后一步有文字 | 最后一步 tool_calls | 判定 |
+| Shape | Last step has text | Last step has tool_calls | Verdict |
 |---|---|---|---|
-| 正常完成 | ✓ | 0 | ✅ |
-| 中间用了工具 | ✓（最后一步） | 前面有，全回填 | ✅ |
-| **悬空** | ✗ | 有，回填数 < 调用数 | ❌ |
-| **空壳** | ✗ | 0 | ❌ |
+| Normal completion | ✓ | none | ✅ |
+| Used tools mid-run | ✓ (last step) | earlier, all filled | ✅ |
+| **Dangling** | ✗ | yes, fewer fills than calls | ❌ |
+| **All denied** | ✗ | yes, all fills are denials | ❌ |
+| **Empty shell** | ✗ | none | ❌ |
 
-官方 transcript 里的 `status` 字段**全是 `DONE`**，挂起的也是——所以不能用。
+The official `status` field in the transcript is **always `DONE`** — even for stalled runs. So it's ignored.
 
-## 安装
+## Install
 
 ```bash
-pip install agy-guard        # Python ≥ 3.9，零第三方依赖
+pip install agy-guard        # Python ≥ 3.9, zero third-party dependencies
 ```
 
-要求：Antigravity Desktop 在跑（读 `~/.gemini/antigravity/`），`agy` CLI 已登录。
+Requires: Antigravity Desktop running (reads `~/.gemini/antigravity/`), `agy` CLI logged in.
 
-## 用法
+## Usage
 
-### 派活 + 守护
+### Launch and guard
 
 ```bash
 agy-guard run prompt.md --out answer.md --timeout 900 --stall 120
 ```
 
-- `--stall 120`：transcript 120 秒没新写入就判定挂起，立即返回
-- 退出码：0 = 真完成，1 = 假成功/挂起，stderr 有诊断
-- 不加 `--out` 直接把回答打到 stdout，可以接管道
+- `--stall 120`: if the transcript has no new writes for 120 s, call it hung and return immediately
+- Exit code: 0 = genuinely done, 1 = false success / stalled (diagnosis on stderr)
+- Without `--out`, the answer goes to stdout — pipe-friendly
 
-### 诊断已有会话
+### Diagnose existing sessions
 
 ```bash
-agy-guard list                     # 最近 15 个会话，逐个 ✅/❌
-agy-guard check 8b496ee9-...       # 单个会话详情
+agy-guard list                     # last 15 conversations, each marked ✅/❌
+agy-guard check 8b496ee9-...       # detail on one conversation
 ```
 
-### 推一把
+### Nudge
 
 ```bash
 agy-guard awake 8b496ee9-...
 ```
 
-给挂起的会话发消息（走 `agentapi send-message`），默认内容是「跳过需要批准的命令继续」。也可以 `--message` 自定义。
+Sends a message to a stalled session (via `agentapi send-message`). Default text tells it to skip the stuck call and finish.
 
-**诚实说明**：如果挂起原因是沙箱审批（`run_command` 悬空），实测新消息**也进不去**——会话在等 IDE 里的人工点击，`awake` 救不回来，只能去 Antigravity 里批准或杀掉会话。`awake` 对「模型空转结束」「外网请求挂死后恢复」这两种挂起有效。所以真正的解法是**提前避免**：派活时确保命令不需要审批，或者用 `check` 的输出快速定位要去哪批准。
+**Honest note:** if the stall is a sandbox approval (`run_command` dangling), the message **will not get through** — the session is waiting for a human click inside the IDE. `awake` works for "model ended empty-handed" and "network call hung then recovered". For sandbox blocks, the fix is prevention: make sure your task's commands don't need approval, or use `check` to find exactly which session to approve.
 
-## 什么时候用
+## When to use it
 
-- 把 Antigravity 接进 cron / CI / 多 agent 流水线
-- 用 `agy -p` 跑批量任务，不想一个个翻 transcript 看哪个空了
-- 长任务跑着，想知道它是在干活还是挂着
+- Wiring Antigravity into cron / CI / multi-agent pipelines
+- Batch `agy -p` runs — don't flip through transcripts to find the empty ones
+- Long-running tasks — know whether it's working or hung
 
-## 不做什么
+## What it doesn't do
 
-- 不绕过沙箱（那是 `--dangerously-skip-permissions` 的事，后果自负）
-- 不改 Antigravity 任何文件，只读 `~/.gemini/antigravity/brain/`
-- 不保证 `agentapi` 协议不变（它没有公开文档，本工具基于 2026-12 的 `hub_*.json` + `agentapi` 二进制）
+- Doesn't bypass the sandbox (that's `--dangerously-skip-permissions`, use at your own risk)
+- Doesn't modify any Antigravity file — read-only on `~/.gemini/antigravity/brain/`
+- No guarantee the `agentapi` protocol stays stable (undocumented; built against the Dec 2026 `hub_*.json` + `agentapi` binary)
 
 ## License
 

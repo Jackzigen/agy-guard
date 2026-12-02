@@ -16,10 +16,10 @@ def _tmp_brain(monkeypatch, cid, rows):
     monkeypatch.setattr("agy_guard.BRAIN", "/tmp/agy_guard_test")
 
 
-# ── 真实会话的最小复刻（从 ~/.gemini/antigravity/brain 逆向） ──
+# ── minimal replicas of real rows (reverse-engineered from ~/.gemini/antigravity/brain) ──
 
 def _input():
-    return {"source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "content": "任务"}
+    return {"source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "content": "task"}
 
 
 def _planner(content="", tools=None, status="DONE"):
@@ -30,25 +30,37 @@ def _planner(content="", tools=None, status="DONE"):
     return r
 
 
-def _generic(n=1):
-    return [{"source": "MODEL", "type": "GENERIC", "status": "DONE", "content": f"ok{i}"} for i in range(n)]
+def _generic(n=1, body="ok"):
+    return [{"source": "MODEL", "type": "GENERIC", "status": "DONE", "content": f"{body}{i}"} for i in range(n)]
+
+
+def _generic_denied(n=1):
+    return [{"source": "MODEL", "type": "GENERIC", "status": "DONE",
+             "content": "Tool call denied: permission required"} for _ in range(n)]
 
 
 def test_normal_completion(monkeypatch):
-    _tmp_brain(monkeypatch, "ok1", [_input(), _planner(content="这是最终回答")])
+    _tmp_brain(monkeypatch, "ok1", [_input(), _planner(content="here is the answer")])
     v = diagnose("ok1")
-    assert v.ok and v.text == "这是最终回答" and v.reason == "正常完成"
+    assert v.ok and v.text == "here is the answer" and v.reason == "Completed normally."
 
 
 def test_tool_then_text_is_ok(monkeypatch):
-    # 中间有工具调用但都回填了，最后一步有文字 → 正常
-    rows = [_input(), _planner(tools=["read_file"]), *_generic(1), _planner(content="做完了")]
+    rows = [_input(), _planner(tools=["read_file"]), *_generic(1), _planner(content="all done")]
     _tmp_brain(monkeypatch, "ok2", rows)
     assert diagnose("ok2").ok
 
 
+def test_text_alongside_tools_still_dangling(monkeypatch):
+    # model said something AND issued tool calls; no fill → dangling, not ok
+    rows = [_input(), _planner(content="let me check", tools=["run_command"])]
+    _tmp_brain(monkeypatch, "bad0", rows)
+    v = diagnose("bad0")
+    assert not v.ok and v.pending_tools == ["run_command"]
+
+
 def test_dangling_tool_calls(monkeypatch):
-    # 今天实撞的形态：最后一步 7 个 tool_calls，0 回填
+    # the exact shape hit today: last step 7 tool_calls, 0 fills
     _tmp_brain(monkeypatch, "bad1", [_input(), _planner(tools=["read_file", "run_command"])])
     v = diagnose("bad1")
     assert not v.ok
@@ -57,17 +69,31 @@ def test_dangling_tool_calls(monkeypatch):
 
 
 def test_partial_dangling(monkeypatch):
-    # 4 个调用只回填 1 个 → 悬空剩下 3 个
     rows = [_input(), _planner(tools=["a", "b", "c", "d"]), *_generic(1)]
     _tmp_brain(monkeypatch, "bad2", rows)
     v = diagnose("bad2")
     assert not v.ok and v.pending_tools == ["b", "c", "d"]
 
 
+def test_all_denied_is_false_success(monkeypatch):
+    # tool_calls all filled, but every fill is a denial, no final text → #794
+    rows = [_input(), _planner(tools=["run_command"]), *_generic_denied(1)]
+    _tmp_brain(monkeypatch, "bad6", rows)
+    v = diagnose("bad6")
+    assert not v.ok and "denied" in v.reason
+
+
+def test_denied_then_text_is_ok(monkeypatch):
+    # denied, then model recovered and wrote a final answer → ok
+    rows = [_input(), _planner(tools=["run_command"]), *_generic_denied(1), _planner(content="did it another way")]
+    _tmp_brain(monkeypatch, "ok3", rows)
+    assert diagnose("ok3").ok
+
+
 def test_empty_shell(monkeypatch):
     _tmp_brain(monkeypatch, "bad3", [_input()])
     v = diagnose("bad3")
-    assert not v.ok and "一步都没走" in v.reason
+    assert not v.ok and "never took a step" in v.reason
 
 
 def test_no_transcript(monkeypatch):
@@ -78,11 +104,10 @@ def test_no_transcript(monkeypatch):
 def test_planner_no_text_no_tools(monkeypatch):
     _tmp_brain(monkeypatch, "bad4", [_input(), _planner(content="   ")])
     v = diagnose("bad4")
-    assert not v.ok and "空转" in v.reason
+    assert not v.ok and "empty-handed" in v.reason
 
 
 def test_status_DONE_is_not_trusted(monkeypatch):
-    # 官方 status 全是 DONE，连挂起的也是——判定不能看它
     rows = [_input(), _planner(tools=["x"], status="DONE")]
     _tmp_brain(monkeypatch, "bad5", rows)
     assert not diagnose("bad5").ok
@@ -102,18 +127,17 @@ def test_stall_seconds(monkeypatch):
     assert 0 <= stall_seconds("s1") < 5
 
 
-# ── wait() 状态机 ──
+# ── wait() state machine ──
 
 def test_wait_detects_stall(monkeypatch):
     _tmp_brain(monkeypatch, "w1", [_input(), _planner(tools=["curl"])])
-    # 把 mtime 拨到 10 分钟前模拟挂起
     p = transcript_path("w1")
     old = time.time() - 600
     os.utime(p, (old, old))
     monkeypatch.setattr("agy_guard.time.sleep", lambda s: None)
     import agy_guard
     v = agy_guard.wait("w1", timeout=30, stall_limit=120, poll=0)
-    assert not v.ok and "挂起" in v.reason and v.stalled_secs >= 600
+    assert not v.ok and "Stalled" in v.reason and v.stalled_secs >= 600
 
 
 def test_wait_returns_on_ok(monkeypatch):
@@ -128,4 +152,13 @@ def test_wait_timeout(monkeypatch):
     monkeypatch.setattr("agy_guard.time.sleep", lambda s: None)
     import agy_guard
     v = agy_guard.wait("w3", timeout=0, stall_limit=99999, poll=0)
-    assert not v.ok and "总超时" in v.reason
+    assert not v.ok and "Timed out" in v.reason
+
+
+def test_wait_does_not_stall_on_fresh_transcript(monkeypatch):
+    # dangling but transcript is fresh → should hit timeout, not stall
+    _tmp_brain(monkeypatch, "w4", [_input(), _planner(tools=["x"])])
+    monkeypatch.setattr("agy_guard.time.sleep", lambda s: None)
+    import agy_guard
+    v = agy_guard.wait("w4", timeout=0, stall_limit=99999, poll=0)
+    assert "Stalled" not in v.reason

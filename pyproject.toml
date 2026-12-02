@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "agy-guard"
 version = "0.1.0"
-description = "Antigravity CLI 后台派活的假成功检测器——agy -p 失败会伪装成 exit 0，这个工具读 transcript 告诉你真相"
+description = "False-success detector and stall watchdog for Antigravity CLI background runs — agy -p fails with exit 0, this reads the transcript and tells the truth"
 readme = "README.md"
 requires-python = ">=3.9"
 license = {text = "MIT"}
