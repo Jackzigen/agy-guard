@@ -66,16 +66,19 @@ $ agy-guard list
 
 ## How detection works
 
-Each conversation is a `transcript.jsonl`. agy-guard looks at the **last** `PLANNER_RESPONSE` and the rows after it:
+Each conversation is a `transcript.jsonl`. agy-guard looks at the **last** `PLANNER_RESPONSE` and the rows after it. Rules are checked in this order; the first match wins:
 
-| Last model step | Tool results after it | Verdict |
+| # | Condition | Verdict |
 |---|---|---|
-| has text, no tool calls | — | ✅ done |
-| has tool calls (with or without text) | fewer than calls | ❌ dangling — a tool never returned |
-| has tool calls (with or without text) | all returned, no later step | ❌ wedged — model stopped after seeing the results |
-| has tool calls (with or without text) | a result carries an error status | ❌ tool errored |
-| no text, no tool calls | — | ❌ empty-handed |
-| none at all | — | ❌ empty shell — model never took a step |
+| 1 | no readable rows (transcript missing, or every line corrupt) | ❌ empty |
+| 2 | no `PLANNER_RESPONSE` at all | ❌ empty shell — model never took a step |
+| 3 | last step has **no tool calls**, has text | ✅ done |
+| 3 | last step has **no tool calls**, no text | ❌ empty-handed |
+| 4 | last step has tool calls, **fewer** tool results than calls after it | ❌ dangling — a tool never returned |
+| 5 | last step has tool calls, all returned, a result carries an error status | ❌ tool errored |
+| 6 | last step has tool calls, all returned OK, no later model step | ❌ wedged — model stopped after seeing the results |
+
+A last step that has text **and** tool calls is never "done": the text is usually "let me check…" and the tool results are the end of the story — a half-finished run.
 
 Two things it refuses to do:
 
@@ -83,7 +86,7 @@ Two things it refuses to do:
 - **Read tool-result text for clues.** An early version grepped for "denied" and flagged a README that merely mentioned the word. Structure only.
 
 The rules were reverse-engineered from real conversations (finished and stalled), not from documentation.
-The unit tests replay those shapes: 25 cases in `tests/test_diagnose.py`.
+The unit tests replay those shapes: 27 cases in `tests/test_diagnose.py`.
 
 ## Usage
 
@@ -124,7 +127,7 @@ Antigravity and approve or cancel. Nudge helps for the "wedged after a tool resu
 
 ```console
 $ python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'   # quote the extras: zsh globs [dev]
-$ .venv/bin/pytest tests/ -q                                   # 25 passed
+$ .venv/bin/pytest tests/ -q                                   # 27 passed
 ```
 
 The tests replay transcript shapes captured from real conversations — finished, dangling,

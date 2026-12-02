@@ -65,9 +65,11 @@ def test_text_plus_tools_all_filled_is_not_done(tmp_path, monkeypatch):
 
 def test_text_only_with_trailing_error_generic_is_done(tmp_path, monkeypatch):
     # a trailing GENERIC error row belongs to an earlier step when the last step has no tool calls
-    _brain(tmp_path, monkeypatch, "r4b", [_input(), _planner(tools=["run_command"]), _generic(1, status="ERROR"),
-                                           _planner(content="recovered, here is the answer")])
-    assert diagnose("r4b").ok
+    _brain(tmp_path, monkeypatch, "r4b", [_input(), _planner(tools=["run_command"]), _generic(1),
+                                           _planner(content="recovered, here is the answer"),
+                                           _generic(1, status="ERROR")])   # trailing error row AFTER the text step
+    v = diagnose("r4b")
+    assert v.ok and "error status" not in v.reason
 
 
 def test_tool_error_status_after_last_step(tmp_path, monkeypatch):
@@ -165,6 +167,23 @@ def test_wait_no_transcript_yet_clock_starts_now(tmp_path, monkeypatch):
     monkeypatch.setattr(agy_guard, "BRAIN", str(tmp_path))
     v = wait("never", 0.3, 100, poll=0.05)
     assert "Timed out" in v.reason and "Stalled" not in v.reason
+
+
+def test_wait_no_transcript_still_honors_stall_limit(tmp_path, monkeypatch):
+    # regression: transcript_age used to return -1 for a missing file, making idle<0 and --stall a no-op
+    monkeypatch.setattr(agy_guard, "BRAIN", str(tmp_path))
+    t = time.time()
+    v = wait("never2", 10, 0.2, poll=0.05)
+    assert "Stalled" in v.reason and time.time() - t < 5
+
+
+def test_list_marks_missing_transcript_as_running(tmp_path, monkeypatch, capsys):
+    root = _brain(tmp_path, monkeypatch, "bbbbbbbb00000000", [_input(), _planner(content="fine")])
+    (root / "aaaaaaaa00000000").mkdir()               # conversation dir, no transcript yet
+    monkeypatch.setattr("sys.argv", ["agy-guard", "list"])
+    agy_guard.main()
+    out = capsys.readouterr().out
+    assert "⏳ aaaaaaaa" in out and "idle=    n/a" in out and "✅ bbbbbbbb" in out
 
 
 def test_wait_detects_completion_mid_poll(tmp_path, monkeypatch):

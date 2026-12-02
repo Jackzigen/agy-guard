@@ -97,13 +97,15 @@ def _summarize_tools(names):
 
 def diagnose(cid, rows=None, bad=0):
     """
-    Rules (reverse-engineered from real sessions, not guessed):
-      - done:               last PLANNER_RESPONSE has non-empty content and NO tool_calls
-      - dangling:           last PLANNER_RESPONSE has tool_calls, fewer tool results after it
-      - wedged-after-fill:  all tool results came back, but no later PLANNER_RESPONSE exists
-      - tool-error:         a tool result after the last step carries a non-success status
-      - empty-handed:       last step has neither text nor tool calls
-      - empty:              no PLANNER_RESPONSE at all
+    Rules, in the order they are checked (reverse-engineered from real sessions, not guessed):
+      1. no rows          → empty: transcript missing, or every line corrupt
+      2. no PLANNER_RESPONSE → empty shell: model never took a step
+      3. last step has no tool calls
+           text           → done
+           no text        → empty-handed
+      4. tool calls, fewer results than calls → dangling: a tool never returned
+      5. tool calls, all returned, one with an error status → tool errored
+      6. tool calls, all returned OK, no later step → wedged: model stopped after seeing the results
     A last step that has text *and* tool_calls is never "done": the text is usually
     "let me check…" and the tool results are the end of the story — a half-finished run.
     The official `status` field reads DONE even for stalled runs. Never trust it.
@@ -147,7 +149,7 @@ def diagnose(cid, rows=None, bad=0):
                     "path outside the session workspace, or a network call hung." + tail)
         return v
     if any(_is_error_result(f) for f in fills):
-        v.pending_tools = pending
+        # all calls returned, at least one with an error status: nothing is pending
         v.reason = f"Tool result(s) after the last step carry an error status. Tools: {_summarize_tools(pending)}." + tail
         return v
     v.reason = (f"Tool result(s) for {_summarize_tools(pending)} came back, but the model never took another step "
@@ -233,7 +235,6 @@ def wait(cid, timeout, stall_limit, poll=5, since=None):
     (a timestamp) to ignore silence older than that moment — `nudge --wait` does, because
     the conversation is by definition already stale when the nudge is sent."""
     t0 = time.time()
-    v = diagnose(cid)
     while time.time() - t0 < timeout:
         v = diagnose(cid)
         if v.ok:
@@ -346,8 +347,10 @@ def main():
         age = transcript_age(cid)
         if v.ok:
             tag = "✅ done"
-        elif age is None or age < RUNNING_GRACE:
-            tag = f"⏳ running (idle {'n/a' if age is None else f'{age}s'} < {RUNNING_GRACE}s grace; re-check later)"
+        elif age is None:
+            tag = f"⏳ running (no transcript yet; re-check in a moment)"
+        elif age < RUNNING_GRACE:
+            tag = f"⏳ running (idle {age}s < {RUNNING_GRACE}s grace; re-check later)"
         else:
             tag = "❌ false success / stalled"
         print(f"{tag} cid={cid} steps={v.steps} idle={'n/a' if age is None else f'{age}s'}")
@@ -368,7 +371,8 @@ def main():
             age = transcript_age(cid)
             idle = f"{age}s" if age is not None else "n/a"
             flag = "✅" if v.ok else ("⏳" if age is None or age < RUNNING_GRACE else "❌")
-            print(f"{flag} {cid[:8]}  steps={v.steps:<3} idle={idle:>7}  {v.reason[:70]}")
+            reason = v.reason[:70] + ("…" if len(v.reason) > 70 else "")
+            print(f"{flag} {cid[:8]}  steps={v.steps:<3} idle={idle:>7}  {reason}")
             shown += 1
             if shown >= 15:
                 break
@@ -377,17 +381,17 @@ def main():
         cid = resolve_cid(args.cid)
         env = _hub_env()
         _agentapi(["send-message", cid, args.message], env, timeout=60)
-        print(f"[agy-guard] message delivered to {cid[:8]}.")
+        print(f"[agy-guard] message delivered to {cid[:8]}.", file=sys.stderr)
         if args.wait:
             v = wait(cid, args.wait, args.wait, 5, since=time.time())
             if v.ok:
-                print(f"[agy-guard] ✅ recovered · {v.steps} steps")
+                print(f"[agy-guard] ✅ recovered · {v.steps} steps", file=sys.stderr)
                 print(v.text)
                 sys.exit(0)
             print(f"[agy-guard] ❌ still not done. {v.reason}", file=sys.stderr)
             sys.exit(1)
         print("[agy-guard] note: if the session is blocked on sandbox approval, the message will NOT get "
-              "through — approve or cancel it inside Antigravity.")
+              "through — approve or cancel it inside Antigravity.", file=sys.stderr)
 
 
 if __name__ == "__main__":
