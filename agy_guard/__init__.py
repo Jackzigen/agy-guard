@@ -34,7 +34,7 @@ class Verdict:
     ok: bool                    # True = a real final answer was produced
     reason: str                 # human-readable conclusion
     cid: str = ""
-    text: str = ""              # model's final answer (set when ok=True)
+    text: str = ""              # model's final answer (filled by diagnose(); ok=True means nothing needs attention)
     steps: int = 0
     pending_tools: list = field(default_factory=list)  # dangling tool-call names
     last_step_at: str = ""
@@ -348,7 +348,7 @@ def main():
         if v.ok:
             tag = "✅ done"
         elif age is None:
-            tag = f"⏳ running (no transcript yet; re-check in a moment)"
+            tag = "⏳ running (no transcript yet; re-check in a moment)"
         elif age < RUNNING_GRACE:
             tag = f"⏳ running (idle {age}s < {RUNNING_GRACE}s grace; re-check later)"
         else:
