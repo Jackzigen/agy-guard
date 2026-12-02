@@ -7,7 +7,7 @@ name = "agy-guard-cli"
 version = "0.1.0"
 description = "False-success detector and stall watchdog for Antigravity CLI background runs — agy -p fails with exit 0, this reads the transcript and tells the truth"
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 license = {text = "MIT"}
 keywords = ["antigravity", "agy", "agent", "cli", "headless", "watchdog", "stall", "transcript"]
 classifiers = [

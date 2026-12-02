@@ -3,7 +3,7 @@
 **Antigravity CLI says `SUCCESS`. It produced nothing. This catches that.**
 
 [![CI](https://github.com/Jackzigen/agy-guard/actions/workflows/tests.yml/badge.svg)](https://github.com/Jackzigen/agy-guard/actions/workflows/tests.yml)
-[![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue)](pyproject.toml)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)](pyproject.toml)
 [![Zero deps](https://img.shields.io/badge/dependencies-0-brightgreen)](agy_guard/__init__.py)
 [![MIT](https://img.shields.io/badge/license-MIT-lightgrey)](LICENSE)
 
