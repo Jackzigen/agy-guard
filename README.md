@@ -19,9 +19,12 @@ agy-guard does not trust the exit code. It reads the conversation transcript und
 `~/.gemini/antigravity/brain/` and answers one question: **did the model actually finish?**
 
 ```console
-$ agy-guard run task.md --out result.md
-[agy-guard] ❌ Stalled: no transcript writes for 182s. Last step issued 7 tool calls, 0 returned.
-    Dangling: run_command ×3, read_file ×4. (196s)
+$ agy-guard run task.md --out SUMMARY.md
+[agy-guard] cid=8b496ee9-36d2-4a4a-ba5b-13a844f4777c model=gemini-4-neon-xhigh
+[agy-guard] ❌ Stalled: no transcript writes for 305s. Last step issued 7 tool calls, 0 returned.
+    Dangling: read_file ×5, run_command ×2. Typical causes: command blocked by sandbox
+    awaiting approval (#794), path outside the session workspace, or a network call hung. (318s)
+[agy-guard] transcript: ~/.gemini/antigravity/brain/8b496ee9-36d2-4a4a-ba5b-13a844f4777c/.system_generated/logs/
 [agy-guard] the conversation is still open inside Antigravity. Open it and approve or cancel
     the pending tool call — agy-guard does not kill it.
 [agy-guard] nudge (only helps when nothing is awaiting approval): agy-guard nudge 8b496ee9
@@ -54,11 +57,11 @@ Already have Antigravity? See how many of your past background runs silently die
 $ agy-guard list
 ✅ 68da1239  steps=4   idle=   219s  Completed normally.
 ✅ c461d676  steps=2   idle=   388s  Completed normally.
-❌ 8b496ee9  steps=9   idle=  4120s  Last step issued 7 tool calls, 0 returned. Dangling: run_command…
+❌ 8b496ee9  steps=9   idle=  1303s  Last step issued 7 tool calls, 0 returned. Dangling: read_file ×5, run_command ×2. Typical…
 ⏳ 7c7d474f  steps=17  idle=    12s  Last step issued 3 tool calls, 2 returned. Dangling: read_file…
 ```
 
-✅ finished · ❌ stalled (silent longer than 180 s) · ⏳ still moving — re-check later.
+✅ finished · ❌ stalled (silent longer than 120 s) · ⏳ still moving — re-check later.
 `list` and `check` are read-only.
 
 ## How detection works
@@ -70,7 +73,8 @@ Each conversation is a `transcript.jsonl`. agy-guard looks at the **last** `PLAN
 | has text, no tool calls | — | ✅ done |
 | has tool calls (with or without text) | fewer than calls | ❌ dangling — a tool never returned |
 | has tool calls (with or without text) | all returned, no later step | ❌ wedged — model stopped after seeing the results |
-| has tool calls | any result carries an error status | ❌ tool errored |
+| has tool calls (with or without text) | a result carries an error status | ❌ tool errored |
+| no text, no tool calls | — | ❌ empty-handed |
 | none at all | — | ❌ empty shell — model never took a step |
 
 Two things it refuses to do:
@@ -79,12 +83,12 @@ Two things it refuses to do:
 - **Read tool-result text for clues.** An early version grepped for "denied" and flagged a README that merely mentioned the word. Structure only.
 
 The rules were reverse-engineered from real conversations (finished and stalled), not from documentation.
-The unit tests replay those shapes: 28 cases in `tests/test_diagnose.py`.
+The unit tests replay those shapes: 25 cases in `tests/test_diagnose.py`.
 
 ## Usage
 
 ```
-agy-guard run <prompt-file|-> [--model M] [--timeout 900] [--stall 180] [--out FILE] [--poll 5]
+agy-guard run <prompt-file|-> [--model M] [--timeout 900] [--stall 300] [--out FILE] [--poll 5]
 agy-guard check <cid>            # diagnose one conversation (id or unique prefix)
 agy-guard list                   # 15 most recent conversations
 agy-guard nudge <cid> [--message MSG] [--wait N]     # alias: awake
@@ -92,8 +96,9 @@ agy-guard nudge <cid> [--message MSG] [--wait N]     # alias: awake
 
 | Flag | Default | Meaning |
 |---|---|---|
+| `--model` | `gemini-4-neon-xhigh` | any model id your Antigravity account can use; override if yours differs |
 | `--timeout` | 900 s | hard ceiling; then `Timed out`, exit 1 |
-| `--stall` | 180 s | no new model step for this long → `Stalled`, exit 1. Reasoning models can sit >120 s on a big tool result; set it above your longest single command |
+| `--stall` | 300 s | no transcript write for this long → `Stalled`, exit 1. Reasoning models can sit 3+ min on a big tool result (neon-xhigh measured at 210 s); keep it above your longest single command |
 | `--out` | stdout | final answer goes to stdout unless `--out` is given; progress always goes to stderr, so stdout is pipeable |
 | exit code | | `0` real answer · `1` stalled / wedged / timed out |
 
@@ -118,9 +123,12 @@ Antigravity and approve or cancel. Nudge helps for the "wedged after a tool resu
 ## Development
 
 ```console
-$ python3 -m pytest tests/ -q        # 28 passed
-$ pip install -e .[dev]
+$ python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'   # quote the extras: zsh globs [dev]
+$ .venv/bin/pytest tests/ -q                                   # 25 passed
 ```
+
+The tests replay transcript shapes captured from real conversations — finished, dangling,
+wedged-after-fill, corrupt tail — none of them guess.
 
 Built against Antigravity Desktop with `agentapi` (Dec 2026). If the transcript format changes upstream,
 `tests/test_diagnose.py` is where a fix lands first — PRs welcome.
