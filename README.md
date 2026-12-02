@@ -11,6 +11,8 @@
 
 > Unofficial community workaround. Not affiliated with Google.
 
+[English](README.md) | [简体中文](README.zh-CN.md)
+
 `agy -p` in headless mode can fail silently: **exit 0, `status: SUCCESS`, no output**.
 Upstream issue [#794](https://github.com/google-antigravity/antigravity-cli/issues/794) has been open since Aug 2026 —
 reproduced on 1.1.20 → 1.5.3 across macOS and Windows.
