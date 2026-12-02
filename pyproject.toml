@@ -3,21 +3,27 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "agy-guard"
+name = "agy-guard-cli"
 version = "0.1.0"
 description = "False-success detector and stall watchdog for Antigravity CLI background runs — agy -p fails with exit 0, this reads the transcript and tells the truth"
 readme = "README.md"
 requires-python = ">=3.9"
 license = {text = "MIT"}
-keywords = ["antigr", "antigravity", "agy", "agent", "cli", "headless", "watchdog"]
+keywords = ["antigravity", "agy", "agent", "cli", "headless", "watchdog", "stall", "transcript"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Environment :: Console",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
     "Programming Language :: Python :: 3",
     "Topic :: Software Development :: Quality Assurance",
 ]
+
+[project.urls]
+Homepage = "https://github.com/Jackzigen/agy-guard"
+Issues = "https://github.com/Jackzigen/agy-guard/issues"
+"Upstream bug" = "https://github.com/google-antigravity/antigravity-cli/issues/794"
 
 [project.scripts]
 agy-guard = "agy_guard:main"

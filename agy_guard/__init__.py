@@ -3,8 +3,11 @@
 agy-guard: make Antigravity CLI background runs tell the truth.
 
 `agy -p` in headless mode fails silently (upstream issue #794, open since Aug 2026):
-exit 0 + status=SUCCESS + no output. This tool reads the transcript and tells you
-what actually happened.
+exit 0 + status=SUCCESS + empty output. agy-guard reads the conversation transcript
+instead of trusting the exit code, and tells you whether the model actually finished,
+is still running, or is wedged on a tool call that never came back.
+
+Zero third-party dependencies. Reads ~/.gemini/antigravity/brain/<cid>/.system_generated/logs/.
 """
 import argparse
 import glob
@@ -15,8 +18,11 @@ import sys
 import time
 from dataclasses import dataclass, field
 
+__version__ = "0.1.0"
+
 BRAIN = os.path.expanduser("~/.gemini/antigravity/brain")
 API = os.path.expanduser("~/.gemini/antigravity/bin/agentapi")
+RUNNING_GRACE = 180  # a non-finished conversation silent for less than this is "running", not "stalled"
 
 
 # ────────────────────────── data ──────────────────────────
@@ -31,16 +37,28 @@ class Verdict:
     pending_tools: list = field(default_factory=list)  # dangling tool-call names
     last_step_at: str = ""
     stalled_secs: int = 0       # seconds since transcript was last written
+    corrupt_lines: int = 0      # jsonl rows that failed to parse
 
 
 # ────────────────────────── transcript forensics ──────────────────────────
 
 def _read_jsonl(path):
+    """Parse a jsonl file row by row. A half-written or corrupt line must not
+    void the rest of the transcript — a crash mid-write is exactly the situation
+    this tool exists to diagnose."""
+    rows, bad = [], 0
     try:
         with open(path, encoding="utf-8") as f:
-            return [json.loads(l) for l in f if l.strip()]
-    except (OSError, json.JSONDecodeError):
-        return []
+            for line in f:
+                if not line.strip():
+                    continue
+                try:
+                    rows.append(json.loads(line))
+                except json.JSONDecodeError:
+                    bad += 1
+    except OSError:
+        return [], 0
+    return rows, bad
 
 
 def transcript_path(cid):
@@ -63,102 +81,145 @@ def _tool_names(p):
 
 
 def _is_error_result(r):
-    """A GENERIC row that came back as a denial/error is not a healthy fill."""
-    s = json.dumps(r, ensure_ascii=False).lower()
-    return any(k in s for k in ('"status": "error"', '"status":"error"', "denied", "permission",
-                                "rejected", "not allowed"))
+    """A GENERIC row whose status is not a healthy completion is not a fill to count on.
+    Only the structured status field is inspected; free-text matching produced a real
+    false positive (a README containing the word 'denied' was flagged as a denial)."""
+    return str(r.get("status", "")).upper() not in ("", "DONE", "OK", "SUCCESS")
 
 
-def diagnose(cid, rows=None):
+def diagnose(cid, rows=None, bad=0):
     """
-    Rules (reverse-engineered from real stalled sessions, not guessed):
-      - done:    last PLANNER_RESPONSE has non-empty content and no tool_calls
-      - dangling: last PLANNER_RESPONSE has tool_calls but fewer GENERIC rows after it
-      - denied:  tool_calls all filled but every fill is an error/denial
-      - empty:   no PLANNER_RESPONSE at all
-    The official `status` field is always DONE — even for stalled runs. Never trust it.
+    Rules (reverse-engineered from real sessions, not guessed):
+      - done:               last PLANNER_RESPONSE has non-empty content and NO tool_calls
+      - dangling:           last PLANNER_RESPONSE has tool_calls, fewer tool results after it
+      - stalled-after-fill: all tool results came back, but no later PLANNER_RESPONSE exists
+      - empty:              no PLANNER_RESPONSE at all
+    A last step that has text *and* tool_calls is never "done": the text is usually
+    "let me check…" and the tool results are the end of the story — a half-finished run.
+    The official `status` field reads DONE even for stalled runs. Never trust it.
     """
-    rows = rows if rows is not None else read_transcript(cid)
-    v = Verdict(ok=False, reason="", cid=cid, steps=len(rows))
+    rows, bad = (_read_jsonl(transcript_path(cid)) if rows is None else (rows, bad))
+    v = Verdict(ok=False, reason="", cid=cid, steps=len(rows), corrupt_lines=bad)
+    tail = f" ({bad} corrupt line(s) skipped at the end of the transcript)" if bad else ""
     if not rows:
         v.reason = "Transcript missing or empty: agy may never have started. Check Antigravity is running."
         return v
 
     planners = _planners(rows)
     if not planners:
-        v.reason = "No model response at all: request was sent but the model never took a step (auth/quota?)."
+        v.reason = "No model response at all: request was sent but the model never took a step (auth/quota?)" + tail
         return v
 
-    last = planners[-1]
+    last_idx = max(i for i, r in enumerate(rows) if r.get("type") == "PLANNER_RESPONSE")
+    last = rows[last_idx]
     v.text = (last.get("content") or "").strip()
     v.last_step_at = last.get("created_at", "")
 
     pending = _tool_names(last)
-    if pending:
-        idx = rows.index(last)
-        fills = [r for r in rows[idx + 1:] if r.get("type") == "GENERIC"]
-        if len(fills) < len(pending):
+    fills = [r for r in rows[last_idx + 1:] if r.get("type") == "GENERIC"]
+    n = len(pending)
+    if fills and any(_is_error_result(f) for f in fills):
+        v.pending_tools = pending
+        v.reason = (f"Tool result(s) after the last step carry an error status. "
+                    f"Tools: {', '.join(pending)}." + tail)
+        return v
+    if n:
+        if len(fills) < n:
             v.pending_tools = pending[len(fills):]
-            v.reason = (f"Last step issued {len(pending)} tool call(s), only {len(fills)} came back. "
+            v.reason = (f"Last step issued {n} tool call{'s' if n != 1 else ''}, {len(fills)} returned. "
                         f"Dangling: {', '.join(v.pending_tools)}. "
-                        "Typical cause: command blocked by sandbox awaiting approval (#794), or a network call hung.")
+                        "Typical causes: command blocked by sandbox awaiting approval (#794), "
+                        "path outside the session workspace, or a network call hung." + tail)
             return v
-        if fills and all(_is_error_result(f) for f in fills):
-            v.reason = (f"All {len(fills)} tool call(s) in the last step were denied or errored, "
-                        "and the model produced no final text. This is the #794 shape.")
-            return v
+        v.pending_tools = []
+        v.reason = (f"Tool result(s) for {', '.join(pending)} came back, but the model never took another step "
+                    "after receiving them. The run is wedged mid-task." + tail)
+        return v
 
     if v.text:
         v.ok = True
-        v.reason = "Completed normally."
+        v.reason = "Completed normally." + tail
         return v
 
-    v.reason = "Last step had neither text nor tool calls: model ended empty-handed."
+    v.reason = "Last step had neither text nor tool calls: model ended empty-handed." + tail
     return v
 
 
+def resolve_cid(prefix):
+    """Accept a short id prefix and expand it to the full directory name."""
+    if os.path.isdir(f"{BRAIN}/{prefix}"):
+        return prefix
+    hits = [d for d in glob.glob(f"{BRAIN}/{prefix}*/")
+            if not os.path.basename(d.rstrip("/")).startswith("temp")]
+    if len(hits) == 1:
+        return os.path.basename(hits[0].rstrip("/"))
+    sys.exit(f"cid prefix {prefix!r} matched {len(hits)} conversations; be more specific." if hits
+             else f"No conversation under {BRAIN} starts with {prefix!r}.")
+
+
 def stall_seconds(cid):
-    """Seconds since the transcript was last written — the only reliable 'hung' signal."""
-    p = transcript_path(cid)
+    """Seconds since the transcript file was last written. -1 if it does not exist yet."""
     try:
-        return int(time.time() - os.path.getmtime(p))
+        return int(time.time() - os.path.getmtime(transcript_path(cid)))
     except OSError:
         return -1
 
 
-# ────────────────────────── launch + guard ──────────────────────────
+# ────────────────────────── agentapi ──────────────────────────
 
 def _hub_env():
+    """Newest hub_*.json first: with several Antigravity windows the stale one
+    points at a dead port. Never print the returned env — it carries the csrf token."""
     hubs = sorted(glob.glob(os.path.expanduser("~/.gemini/antigravity/daemon/hub_*.json")),
                   key=os.path.getmtime, reverse=True)
     if not hubs:
         sys.exit("No hub_*.json found: Antigravity isn't running. Open it first.")
-    h = json.load(open(hubs[0]))
+    with open(hubs[0], encoding="utf-8") as f:
+        h = json.load(f)
     e = dict(os.environ)
     e["ANTIGRAVITY_LS_ADDRESS"] = f"127.0.0.1:{h['httpPort']}"
     e["ANTIGRAVITY_CSRF_TOKEN"] = h["csrfToken"]
     return e
 
 
-def launch(prompt, model, title):
-    """Start a new conversation via agentapi; return the conversation id."""
-    r = subprocess.run([API, "new-conversation", f"--model={model}", f"--title={title}", prompt],
-                       env=_hub_env(), capture_output=True, text=True, timeout=120)
+def _scrub(text, env):
+    """Strip the csrf token from anything we are about to print."""
+    tok = env.get("ANTIGRAVITY_CSRF_TOKEN", "")
+    return text.replace(tok, "***") if tok else text
+
+
+def _agentapi(args, env, timeout=120):
+    try:
+        r = subprocess.run([API, *args], env=env, capture_output=True, text=True, timeout=timeout)
+    except FileNotFoundError:
+        sys.exit(f"agentapi not found at {API}: install Antigravity Desktop first.")
+    except subprocess.TimeoutExpired:
+        sys.exit(f"agentapi {' '.join(args[:1])} timed out after {timeout}s.")
     try:
         resp = json.loads(r.stdout)
     except json.JSONDecodeError:
-        sys.exit(f"agentapi returned non-JSON: {r.stdout[:200]} {r.stderr[:200]}")
+        sys.exit("agentapi returned non-JSON: " + _scrub(f"{r.stdout[:200]} {r.stderr[:200]}", env))
     if resp.get("error"):
-        sys.exit(f"agentapi error: {resp['error']}")
-    return resp["response"]["newConversation"]["conversationId"]
+        sys.exit("agentapi error: " + _scrub(str(resp["error"]), env))
+    return resp
+
+
+def launch(prompt, model, title):
+    """Start a new conversation via agentapi; return the conversation id."""
+    resp = _agentapi(["new-conversation", f"--model={model}", f"--title={title}", prompt], _hub_env())
+    cid = (resp.get("response") or {}).get("newConversation", {}).get("conversationId")
+    if not cid:
+        sys.exit("agentapi created the conversation but returned no conversationId: "
+                 + json.dumps(resp)[:300])
+    return cid
 
 
 def wait(cid, timeout, stall_limit, poll=5):
     """Poll until truly done / judged hung / timed out. Returns a Verdict."""
     t0 = time.time()
+    v = diagnose(cid)
     while time.time() - t0 < timeout:
-        rows = read_transcript(cid)
-        v = diagnose(cid, rows)
+        v = diagnose(cid)
         if v.ok:
             return v
         s = stall_seconds(cid)
@@ -174,38 +235,71 @@ def wait(cid, timeout, stall_limit, poll=5):
 
 # ────────────────────────── CLI ──────────────────────────
 
+DEFAULT_NUDGE = ("Continue. If the previous tool call never returned, skip it and finish "
+                 "the task with a final answer.")
+
+
+def _print_failure(v, took=None):
+    t = f" ({took}s)" if took is not None else ""
+    print(f"[agy-guard] ❌ {v.reason}{t}", file=sys.stderr)
+    print(f"[agy-guard] transcript: {BRAIN}/{v.cid}/.system_generated/logs/", file=sys.stderr)
+    if "Dangling" in v.reason or "sandbox" in v.reason:
+        print("[agy-guard] the conversation is still open inside Antigravity. "
+              "Open it and approve or cancel the pending tool call — agy-guard does not kill it.",
+              file=sys.stderr)
+    print(f"[agy-guard] nudge (only helps when nothing is awaiting approval): "
+          f"agy-guard nudge {v.cid[:8]}", file=sys.stderr)
+
+
 def main():
+    # emoji in output must not explode on a non-UTF-8 pipe (Windows CI); fail-safe, 3.9-compatible
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
+
     ap = argparse.ArgumentParser(
         prog="agy-guard",
         description="False-success detector and stall watchdog for Antigravity CLI background runs.")
+    ap.add_argument("--version", action="version", version=f"agy-guard {__version__}")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     r = sub.add_parser("run", help="Launch a task and guard it (wraps agentapi new-conversation)")
-    r.add_argument("prompt_file", help="path to a file containing the prompt")
+    r.add_argument("prompt_file", help="path to a file containing the prompt (use - for stdin)")
     r.add_argument("--model", default="gemini-4-neon-xhigh")
     r.add_argument("--title", default=None)
     r.add_argument("--timeout", type=int, default=900, help="hard timeout in seconds (default 900)")
-    r.add_argument("--stall", type=int, default=120, help="seconds without transcript writes to call it hung (default 120)")
+    r.add_argument("--stall", type=int, default=180,
+                   help="seconds without a new model step to call it hung (default 180; "
+                        "reasoning models can think >120s after a big tool result — raise it above "
+                        "your longest single command)")
     r.add_argument("--out", default=None, help="write the final answer to this file")
+    r.add_argument("--poll", type=int, default=5, help="seconds between transcript checks")
 
     c = sub.add_parser("check", help="Diagnose an existing conversation")
-    c.add_argument("cid", help="conversation id (directory name under brain/)")
+    c.add_argument("cid", help="conversation id or an unambiguous prefix")
 
     sub.add_parser("list", help="List recent conversations and diagnose each")
 
-    a = sub.add_parser("awake", help="Nudge a stalled conversation with a message")
-    a.add_argument("cid")
-    a.add_argument("--message", default="Continue. If the previous tool call never returned, skip it and finish the task with a final answer.")
+    a = sub.add_parser("nudge", aliases=["awake"], help="Send a message into a stalled conversation")
+    a.add_argument("cid", help="conversation id or prefix")
+    a.add_argument("--message", default=DEFAULT_NUDGE,
+                   help="text to send (default asks the model to skip the stuck call and finish)")
+    a.add_argument("--wait", type=int, default=0,
+                   help="after sending, wait up to N seconds for a final answer")
 
     args = ap.parse_args()
 
     if args.cmd == "run":
-        prompt = open(args.prompt_file, encoding="utf-8").read()
-        title = args.title or os.path.basename(args.prompt_file)[:40]
+        prompt = sys.stdin.read() if args.prompt_file == "-" else open(args.prompt_file, encoding="utf-8").read()
+        if not prompt.strip():
+            sys.exit("prompt is empty")
+        title = args.title or (os.path.basename(args.prompt_file)[:40] if args.prompt_file != "-" else "agy-guard")
         cid = launch(prompt, args.model, title)
-        print(f"[agy-guard] cid={cid} model={args.model}", flush=True)
+        print(f"[agy-guard] cid={cid} model={args.model}", file=sys.stderr, flush=True)
         t0 = time.time()
-        v = wait(cid, args.timeout, args.stall)
+        v = wait(cid, args.timeout, args.stall, args.poll)
         took = int(time.time() - t0)
         if v.ok:
             print(f"[agy-guard] ✅ done in {took}s · {v.steps} steps", file=sys.stderr)
@@ -215,16 +309,20 @@ def main():
             else:
                 print(v.text)
             sys.exit(0)
-        print(f"[agy-guard] ❌ {v.reason} ({took}s)", file=sys.stderr)
-        print(f"[agy-guard] transcript: {BRAIN}/{v.cid}/.system_generated/logs/", file=sys.stderr)
-        print(f"[agy-guard] nudge: agy-guard awake {v.cid}", file=sys.stderr)
+        _print_failure(v, took)
         sys.exit(1)
 
     elif args.cmd == "check":
-        v = diagnose(args.cid)
-        v.stalled_secs = stall_seconds(args.cid)
-        tag = "✅ done" if v.ok else "❌ false success / stalled"
-        print(f"{tag} cid={v.cid} steps={v.steps} stalled={v.stalled_secs}s")
+        cid = resolve_cid(args.cid)
+        v = diagnose(cid)
+        s = stall_seconds(cid)
+        if v.ok:
+            tag = "✅ done"
+        elif s < RUNNING_GRACE:
+            tag = f"⏳ running (idle {s}s < {RUNNING_GRACE}s grace; re-check later)"
+        else:
+            tag = "❌ false success / stalled"
+        print(f"{tag} cid={cid} steps={v.steps} idle={s}s")
         print(f"  {v.reason}")
         if v.ok and v.text:
             print("  ── final answer ──")
@@ -240,23 +338,26 @@ def main():
             v = diagnose(cid)
             s = stall_seconds(cid)
             idle = f"{s}s" if s >= 0 else "n/a"
-            flag = "✅" if v.ok else "❌"
+            flag = "✅" if v.ok else ("⏳" if s < RUNNING_GRACE else "❌")
             print(f"{flag} {cid[:8]}  steps={v.steps:<3} idle={idle:>7}  {v.reason[:70]}")
 
-    elif args.cmd == "awake":
-        r = subprocess.run([API, "send-message", args.cid, args.message],
-                           env=_hub_env(), capture_output=True, text=True, timeout=60)
-        try:
-            ok = bool(json.loads(r.stdout).get("response", {}).get("sendMessage"))
-        except json.JSONDecodeError:
-            ok = False
-        if ok:
-            print(f"[agy-guard] message delivered to {args.cid[:8]}. "
-                  "Note: if the session is blocked on sandbox approval, the message will NOT get through — "
-                  "approve or kill it inside Antigravity.")
-        else:
-            print(f"[agy-guard] send failed: {(r.stderr or r.stdout)[:200]}", file=sys.stderr)
+    elif args.cmd in ("nudge", "awake"):
+        cid = resolve_cid(args.cid)
+        env = _hub_env()
+        resp = _agentapi(["send-message", cid, args.message], env, timeout=60)
+        if not (resp.get("response") or {}).get("sendMessage"):
+            sys.exit("send failed: " + _scrub(json.dumps(resp)[:200], env))
+        print(f"[agy-guard] message delivered to {cid[:8]}.")
+        if args.wait:
+            v = wait(cid, args.wait, args.wait, 5)
+            if v.ok:
+                print(f"[agy-guard] ✅ recovered · {v.steps} steps")
+                print(v.text)
+                sys.exit(0)
+            print(f"[agy-guard] ❌ still not done. {v.reason}", file=sys.stderr)
             sys.exit(1)
+        print("[agy-guard] note: if the session is blocked on sandbox approval, the message will NOT get "
+              "through — approve or cancel it inside Antigravity.")
 
 
 if __name__ == "__main__":
