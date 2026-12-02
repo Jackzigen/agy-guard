@@ -1,5 +1,7 @@
 # agy-guard
 
+<img src="docs/hero.png" alt="agy 说 SUCCESS 但什么都没产出，agy-guard 抓出挂起" width="100%">
+
 **Antigravity CLI 说它成功了，其实什么都没干。**
 
 ```
