@@ -138,4 +138,8 @@ wedged-after-fill, corrupt tail — none of them guess.
 Built against Antigravity Desktop with `agentapi` (Dec 2026). If the transcript format changes upstream,
 `tests/test_diagnose.py` is where a fix lands first — PRs welcome.
 
+## Related tools
+
+- [agy-doctor](https://github.com/Jackzigen/agy-doctor) — Antigravity/Gemini **access** failures (exit-region blocks, IP misjudgment, proxy gaps, account locks): read-only diagnosis skill with a zero-dependency probe. agy-guard watches your sessions; agy-doctor explains why you can't start one.
+
 MIT
