@@ -141,5 +141,6 @@ Built against Antigravity Desktop with `agentapi` (Dec 2026). If the transcript 
 ## Related tools
 
 - [agy-doctor](https://github.com/Jackzigen/agy-doctor) — Antigravity/Gemini **access** failures (exit-region blocks, IP misjudgment, proxy gaps, account locks): read-only diagnosis skill with a zero-dependency probe. agy-guard watches your sessions; agy-doctor explains why you can't start one.
+- [agy-relay](https://github.com/Jackzigen/agy-relay) — quota **failover**: when Antigravity hits its cap, relay the session to the official `agy` API-key mode (burning your idle monthly credits) or Jules with a deterministic context pack. agy-guard tells you the session is stuck; agy-relay moves the work somewhere with quota.
 
 MIT
